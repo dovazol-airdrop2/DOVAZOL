@@ -1,0 +1,184 @@
+import logging
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ParseMode
+from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, MessageHandler, filters, ContextTypes
+from telegram.helpers import escape_markdown
+
+# Setup logging
+logging.basicConfig(
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+
+BOT_TOKEN = 'YOUR_BOT_TOKEN'
+CHANNEL_USERNAME = '@dolt_token'  # use your channel username without "https://youtube.com/..."
+
+# Temporary data storage
+users = {}  # {user_id: {"balance": int, "referrals": set, "joined": bool}}
+referral_bonus = 5
+withdraw_threshold = 50
+daily_bonus_amount = 2
+
+WELCOME_TEXT = (
+    "👋 Welcome to the Refer & Earn Bot!\n\n"
+    "Earn ₹5 for every friend you refer. Use the buttons below to navigate."
+)
+
+EARNING_METHODS = (
+    "💰 How to Earn:\n"
+    "- Share your referral link.\n"
+    "- Get ₹5 for every successful referral.\n"
+    "- Check your balance anytime.\n"
+    "- Withdraw once balance reaches ₹50.\n"
+    "- Claim daily bonus for free credits.\n"
+)
+
+# Utility to generate referral link for user
+def generate_referral_link(user_id: int) -> str:
+    return f"https://t.me/YOUR_BOT_USERNAME?start={user_id}"
+
+# Keyboard layouts
+
+def main_menu_keyboard():
+    keyboard = [
+        [InlineKeyboardButton("💼 Balance", callback_data='balance'),
+         InlineKeyboardButton("🔗 Referral Link", callback_data='referral')],
+        [InlineKeyboardButton("💸 Withdraw", callback_data='withdraw'),
+         InlineKeyboardButton("📈 How to Earn", callback_data='how_to_earn')],
+        [InlineKeyboardButton("🎁 Daily Bonus", callback_data='daily_bonus')]
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+def back_to_main_keyboard():
+    keyboard = [
+        [InlineKeyboardButton("🔙 Back", callback_data='back')],
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    # check if user already registered
+    if user.id not in users:
+        # Register new user with 0 balance and empty referrals
+        users[user.id] = {"balance": 0, "referrals": set(), "joined": False}
+
+        # Check if user was referred via /start <referrer_id>
+        args = context.args
+        if args:
+            try:
+                referrer_id = int(args[0])
+                if referrer_id != user.id and referrer_id in users:
+                    # Add this user to referrer's referrals if not already referred
+                    if user.id not in users[referrer_id]["referrals"]:
+                        users[referrer_id]["referrals"].add(user.id)
+                        # Add ₹5 to referrer's balance
+                        users[referrer_id]["balance"] += referral_bonus
+            except ValueError:
+                pass
+
+    # Now check if user joined the required channel
+    # Telegram API workaround - use get_chat_member
+    try:
+        member_status = await context.bot.get_chat_member(CHANNEL_USERNAME, user.id)
+        if member_status.status in ['member', 'administrator', 'creator']:
+            users[user.id]["joined"] = True
+            # Send welcome + menu
+            await update.message.reply_text(
+                WELCOME_TEXT,
+                reply_markup=main_menu_keyboard()
+            )
+        else:
+            users[user.id]["joined"] = False
+            await update.message.reply_text(
+                f"⚠️ You need to join our channel first: {CHANNEL_USERNAME}\n\n"
+                "Please join and then send /start again."
+            )
+    except Exception as e:
+        logger.error(f"Error checking channel membership: {e}")
+        await update.message.reply_text(
+            "🚨 Could not verify channel membership. Please ensure you joined the channel and try again."
+        )
+
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user_id = query.from_user.id
+
+    if user_id not in users or not users[user_id]["joined"]:
+        await query.edit_message_text(
+            f"⚠️ You must join the channel {CHANNEL_USERNAME} to use this bot.\n"
+            "Please join and send /start again."
+        )
+        return
+
+    data = query.data
+
+    if data == 'balance':
+        balance = users[user_id]["balance"]
+        referral_count = len(users[user_id]["referrals"])
+        text = (
+            f"💼 Your Balance: ₹{balance}\n"
+            f"👥 Referrals: {referral_count}\n"
+            f"💵 Earnings per referral: ₹{referral_bonus}\n"
+        )
+        await query.edit_message_text(text, reply_markup=back_to_main_keyboard())
+
+    elif data == 'referral':
+        link = generate_referral_link(user_id)
+        text = (
+            "🔗 Your Referral Link:\n"
+            f"{link}\n\n"
+            "Share this link to earn ₹5 per referral!"
+        )
+        await query.edit_message_text(text, reply_markup=back_to_main_keyboard())
+
+    elif data == 'withdraw':
+        balance = users[user_id]["balance"]
+        if balance >= withdraw_threshold:
+            users[user_id]["balance"] = 0
+            text = (
+                f"💸 Withdrawal request successful!\n"
+                f"Amount withdrawn: ₹{balance}\n\n"
+                "You will receive your payment shortly."
+            )
+        else:
+            text = (
+                f"💸 Your balance is ₹{balance}. Minimum ₹{withdraw_threshold} is required to withdraw."
+            )
+        await query.edit_message_text(text, reply_markup=back_to_main_keyboard())
+
+    elif data == 'how_to_earn':
+        await query.edit_message_text(EARNING_METHODS, reply_markup=back_to_main_keyboard())
+
+    elif data == 'daily_bonus':
+        # Give daily bonus only once per day; for simplicity, allow once per bot start session
+        # Could be enhanced with timestamps, but omitted for brevity
+        if not users[user_id].get("daily_bonus_claimed", False):
+            users[user_id]["balance"] += daily_bonus_amount
+            users[user_id]["daily_bonus_claimed"] = True
+            text = f"🎁 You claimed your daily bonus of ₹{daily_bonus_amount}! Your new balance is ₹{users[user_id]['balance']}."
+        else:
+            text = "🎁 You already claimed your daily bonus today. Come back tomorrow!"
+        await query.edit_message_text(text, reply_markup=back_to_main_keyboard())
+
+    elif data == 'back':
+        await query.edit_message_text(WELCOME_TEXT, reply_markup=main_menu_keyboard())
+
+async def new_chat_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    for member in update.message.new_chat_members:
+        if member.is_bot:
+            continue
+        # Greet new members on groups (if added in group)
+        await update.message.reply_text(f"Welcome {member.full_name}! Use /start to begin using the bot.")
+
+def main():
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CallbackQueryHandler(button_handler))
+    app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, new_chat_members))
+
+    app.run_polling()
+
+if __name__ == '__main__':
+    main()
